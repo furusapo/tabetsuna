@@ -160,6 +160,14 @@
   .tabs { display:flex; align-items:center; gap:4px; border:1px solid var(--line); border-radius:10px; background:white; padding:3px; }
   .admin-context { max-width:465px; padding:14px 17px; margin-bottom:16px; }
   .demo-tools { margin-bottom:16px; }
+  .quota-panel, .report-notice { margin-block:16px; padding:14px 17px; }
+  .report-notice { border-color:var(--danger-line); }
+  .report-notice h2, .report-notice p { margin-bottom:8px; }
+  .pickup-group { border:1px solid var(--line); border-radius:12px; padding:12px; margin-block:12px; }
+  .pickup-group .field { margin-block:8px; }
+  .report-photo { max-width:100%; max-height:320px; object-fit:contain; border-radius:10px; }
+  .field textarea { width:100%; min-height:96px; border:1px solid var(--control); border-radius:10px; padding:8px 10px; font:inherit; }
+  .tabs { flex-wrap:wrap; }
   .register { margin-bottom:16px; }
   .register summary { padding:13px 16px; min-height:48px; font-weight:750; color:var(--brand-dark); cursor:pointer; }
   .form { padding:0 16px 16px; display:grid; gap:13px; }
@@ -243,15 +251,14 @@ function icon(name) {
 }
 let organizations = {};
 const prefectures = '北海道 青森県 岩手県 宮城県 秋田県 山形県 福島県 茨城県 栃木県 群馬県 埼玉県 千葉県 東京都 神奈川県 新潟県 富山県 石川県 福井県 山梨県 長野県 岐阜県 静岡県 愛知県 三重県 滋賀県 京都府 大阪府 兵庫県 奈良県 和歌山県 鳥取県 島根県 岡山県 広島県 山口県 徳島県 香川県 愛媛県 高知県 福岡県 佐賀県 長崎県 熊本県 大分県 宮崎県 鹿児島県 沖縄県'.split(' ');
-const locations = { suga:'須賀食品', sano:'豆心フーズ（佐野）' };
-const assignments = { '栃木県':'sano', '埼玉県':'suga' };
+let locations = {};
 const pickupWindows = ['10:00〜12:00', '14:00〜16:00'];
 const dayFormat = new Intl.DateTimeFormat('ja-JP', { month:'long', day:'numeric', weekday:'short', timeZone:'UTC' });
 const handoffFormat = new Intl.DateTimeFormat('ja-JP', { year:'numeric', month:'long', day:'numeric', hour:'2-digit', minute:'2-digit', hourCycle:'h23', timeZone:'Asia/Tokyo' });
 const monthFormat = new Intl.DateTimeFormat('ja-JP', { year:'numeric', month:'long', timeZone:'UTC' });
 const jstParts = new Intl.DateTimeFormat('ja-JP', { year:'numeric', month:'2-digit', day:'2-digit', timeZone:'Asia/Tokyo' }).formatToParts(new Date());
 const jstDate = type => jstParts.find(part => part.type === type).value;
-const today = [jstDate('year'), jstDate('month'), jstDate('day')].join('-');
+let today = [jstDate('year'), jstDate('month'), jstDate('day')].join('-');
 const asDate = value => new Date(value + 'T00:00:00Z');
 const iso = date => date.toISOString().slice(0, 10);
 function shift(value, days) {
@@ -261,14 +268,14 @@ function shift(value, days) {
 }
 const pretty = date => dayFormat.format(asDate(date));
 const escapeHtml = str => String(str).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
-const blankData = () => ({ products:[], bookings:[], profiles:{} });
+const blankData = () => ({ products:[], bookings:[], profiles:{}, reports:[], tofu:null, exceptions:[], restricted:false });
 let data = blankData();
 const setupToken = new URLSearchParams(window.location.hash.slice(1)).get('setup');
 let snapshotVersion = 0;
 let pendingRequests = 0;
 const state = {
   page:'login', role:null, organization:null, sites:[], site:'suga', manager:false, mustChange:false, demo:null,
-  use:today, tab:'stock', month:today.slice(0,7)+'-01', quantities:new Map(), selection:new Map()
+  use:today, filter:'all', tab:'stock', month:today.slice(0,7)+'-01', quantities:new Map(), selection:new Map()
 };
 const main = document.querySelector('#main');
 const nav = document.querySelector('#nav');
@@ -302,15 +309,21 @@ function loadSnapshot(snapshot) {
   const {role,organization,sites,manager,mustChange} = snapshot.session;
   Object.assign(state, {role,organization,sites,manager,mustChange});
   if (role === 'staff' && !sites.includes(state.site)) state.site = sites[0];
-  data = {products:snapshot.products,bookings:snapshot.bookings,profiles:snapshot.profiles};
+  if (snapshot.day) {
+    today = snapshot.day;
+    if (state.use < today) state.use = today;
+  }
+  if (snapshot.sites) locations = Object.fromEntries(snapshot.sites.map(site => [site.id, site.name]));
+  const {products,bookings,profiles,reports = [],tofu = null,exceptions = [],restricted = false} = snapshot;
+  data = {products,bookings,profiles,reports,tofu,exceptions,restricted};
   organizations = snapshot.organizations;
-  if (state.demo && role === 'member') pruneSelection();
+  if (role === 'member') pruneSelection();
   return true;
 }
 function startPage() {
   if (state.mustChange) return 'password';
   if (state.role === 'staff') return 'admin';
-  return profileComplete(currentProfile()) ? 'home' : 'profile';
+  return 'home';
 }
 async function refreshData() {
   const version = ++snapshotVersion;
@@ -342,13 +355,25 @@ function getProfile(organization) {
 }
 const currentProfile = () => getProfile(state.organization);
 const profileComplete = profile => Boolean(profile?.address && profile.contactName && profile.city && prefectures.includes(profile.prefecture));
-const siteFor = profile => assignments[profile?.prefecture] || null;
-const memberSite = () => siteFor(currentProfile());
 const ownsBooking = booking => state.role === 'member' && booking.organization === state.organization;
 const atSite = product => product.site === state.site;
-const bookable = product => state.role === 'member' && product.site === memberSite() && product.expires >= state.use && product.stock > 0;
+function pickupRange(product, use = state.use) {
+  const start = product.pickupFrom ?? use;
+  const end = product.pickupUntil ?? use;
+  return { from: start < today ? today : start, until: end > use ? use : end };
+}
+const bookable = product => {
+  const {from,until} = pickupRange(product);
+  return state.role === 'member' && !data.restricted && product.expires >= state.use && product.stock > 0 && from <= until;
+};
+function tofuQuota() {
+  const base = data.tofu?.defaultLimit ?? null;
+  const limit = base === null ? null : data.tofu.overrides[state.use] ?? base;
+  const used = data.tofu?.totals[state.use] ?? 0;
+  return {limit,used,remaining:Math.max(0,(limit ?? 0)-used)};
+}
+const availableQuantity = product => product.category === 'tofu' ? Math.min(product.stock,tofuQuota().remaining) : product.stock;
 const heading = (title, detail, showOrg = false) => '<div class="intro">'+(showOrg ? '<div class="overline">'+icon('group')+escapeHtml(organizations[state.organization].name)+'</div>' : '')+'<h1 id="page-title" tabindex="-1">'+title+'</h1><p class="muted">'+detail+'</p></div>';
-const locationLabel = profile => escapeHtml(profile.prefecture + profile.city);
 const addressLabel = profile => (profile.postalCode ? '〒'+escapeHtml(displayPostalCode(profile.postalCode))+' ' : '')+
   escapeHtml(profile.prefecture + profile.city + (profile.address || ''));
 function demoAccess() {
@@ -384,7 +409,7 @@ function profile() {
   const saved = currentProfile();
   const complete = profileComplete(saved);
   const options = prefectures.map(prefecture => '<option'+(saved?.prefecture === prefecture ? ' selected':'')+'>'+prefecture+'</option>').join('');
-  return '<section class="account-page">'+heading(complete ? '住所・担当者を変更する' : '住所・担当者を登録する','子ども食堂の住所から受取拠点が自動で決まります。',true)+
+  return '<section class="account-page">'+heading(complete ? '住所・担当者を変更する' : '住所・担当者を登録する','団体の住所と担当者を登録できます。',true)+
     '<form class="panel form account-form" id="location-form">'+
     '<fieldset class="address-fields"><legend>子ども食堂の住所</legend>'+
     '<label class="field">郵便番号 <span class="form-note">（任意）</span><input name="postalCode" inputmode="numeric" maxlength="15" autocomplete="postal-code" placeholder="例：327-0843" aria-describedby="postal-hint" value="'+
@@ -404,13 +429,7 @@ function profile() {
 }
 function locationPreview(profile) {
   if (!profile?.city || !profile.prefecture) return '';
-  const site = siteFor(profile);
-  return site ? '受取拠点　'+locations[site]+'（'+profile.prefecture+'）' : 'この都道府県の受取拠点は未設定です。';
-}
-function assignedPlace(site) {
-  return '<div class="assigned-place"><strong>受取拠点</strong>'+
-    '<div class="assigned-site">'+icon('pin')+(site ? locations[site] : '未設定')+'</div>'+
-    '<p class="form-note">'+locationLabel(currentProfile())+'の所在地から自動で選択</p></div>';
+  return '登録する所在地　'+escapeHtml(profile.prefecture+profile.city);
 }
 function sites() {
   return '<fieldset><legend>受取拠点</legend><div class="sites">'+Object.entries(locations).filter(([id]) => state.sites.includes(id)).map(([id,label]) =>
@@ -425,21 +444,24 @@ function foodPhoto(product) {
     : '<div class="food-placeholder" aria-label="写真なし">'+icon('bowl')+'</div>';
 }
 function quantity(product) {
-  return Math.min(product.stock, Math.max(1, state.quantities.get(product.id) || 1));
+  return Math.max(1,Math.min(availableQuantity(product),state.quantities.get(product.id) || 1));
 }
 function card(product) {
   const {id,name,kind,expires,stock,unit,site} = product;
+  const available = availableQuantity(product);
+  const disabled = available === 0;
   const escapedName = escapeHtml(name);
   const amount = quantity(product);
   const selected = state.selection.has(id);
   return '<article class="card panel" data-product="'+id+'">'+foodPhoto(product)+'<div class="card-content"><h3>'+escapedName+'</h3>'+
     '<dl class="meta"><div><dt>'+kind+'</dt><dd><span class="pill'+(expires <= shift(state.use,2) ? ' soon':'')+'">'+pretty(expires)+'</span></dd></div>'+
     '<div><dt>在庫</dt><dd>'+stock+' '+escapeHtml(unit)+'</dd></div><div><dt>受取場所</dt><dd>'+locations[site]+'</dd></div></dl>'+
+    (product.pickupFrom || product.pickupSlot ? '<p class="form-note">引き取り可能 '+pickupDateLabel(product)+'</p>' : '')+
     '<div class="card-actions"><div class="quantity"><label for="qty-'+id+'" class="quantity-label">希望数量 <span class="sr">'+escapedName+'</span></label><div class="stepper">'+
-    '<button type="button" class="btn" data-action="decrease" data-id="'+id+'" aria-label="'+escapedName+'を1つ減らす" '+(amount === 1 ? 'disabled':'')+'>−</button>'+
-    '<input id="qty-'+id+'" type="number" inputmode="numeric" min="1" max="'+stock+'" step="1" value="'+amount+'" data-qty="'+id+'">'+
-    '<button type="button" class="btn" data-action="increase" data-id="'+id+'" aria-label="'+escapedName+'を1つ増やす" '+(amount === stock ? 'disabled':'')+'>＋</button></div></div>'+
-    '<button type="button" class="btn primary wide selection-toggle" data-action="select-product" data-id="'+id+'" aria-pressed="'+selected+'">'+selectionLabel(product,selected)+'</button></div></div></article>';
+    '<button type="button" class="btn" data-action="decrease" data-id="'+id+'" aria-label="'+escapedName+'を1つ減らす" '+(disabled || amount === 1 ? 'disabled':'')+'>−</button>'+
+    '<input id="qty-'+id+'" type="number" inputmode="numeric" min="1" max="'+Math.max(1,available)+'" step="1" value="'+amount+'" data-qty="'+id+'" '+(disabled ? 'disabled' : '')+'>'+
+    '<button type="button" class="btn" data-action="increase" data-id="'+id+'" aria-label="'+escapedName+'を1つ増やす" '+(disabled || amount >= available ? 'disabled':'')+'>＋</button></div></div>'+
+    '<button type="button" class="btn primary wide selection-toggle" data-action="select-product" data-id="'+id+'" aria-pressed="'+selected+'" '+(disabled && !selected ? 'disabled' : '')+'>'+(disabled && !selected ? '予約枠なし' : selectionLabel(product,selected))+'</button></div></div></article>';
 }
 function selectionLabel(product, selected) {
   return (selected ? '選択を外す' : '予約に追加')+'<span class="sr"> '+escapeHtml(product.name)+'</span>';
@@ -450,21 +472,46 @@ function selectionBar() {
     '<button type="button" class="btn primary" data-action="review">まとめて予約</button></div>';
 }
 const empty = message => '<div class="panel quote">'+icon('bowl')+'<p>'+message+'</p></div>';
+function pickupDateLabel(product) {
+  const dates = product.pickupFrom
+    ? (product.pickupFrom === product.pickupUntil ? pretty(product.pickupFrom) : pretty(product.pickupFrom)+'〜'+pretty(product.pickupUntil))
+    : '活動当日';
+  return dates+' '+(product.pickupSlot || '時間帯を選択');
+}
+function quotaPanel() {
+  const {limit,used,remaining} = tofuQuota();
+  return '<div class="panel quota-panel"><strong>豆腐の予約枠</strong>'+
+    (limit === null ? '<p class="form-note">利用人数の設定後に豆腐を予約できます。管理者にお問い合わせください。</p>' :
+      '<dl class="meta"><div><dt>上限</dt><dd>'+limit+'丁</dd></div><div><dt>予約済み</dt><dd>'+used+'丁</dd></div>'+
+      '<div><dt>残り</dt><dd><strong>'+remaining+'丁</strong></dd></div></dl>')+'</div>';
+}
+const inquiryLink = '<a href="https://furusapojapan.com/#contact" target="_blank" rel="noopener noreferrer">問い合わせ</a>';
+function reportNotice() {
+  const outstanding = data.reports.filter(item => item.status === 'overdue' ||
+    (item.status === 'waiting' && item.use < today)).sort((a,b) => a.use.localeCompare(b.use));
+  if (!outstanding.length) return '';
+  const overdue = outstanding.filter(item => item.status === 'overdue');
+  const first = overdue[0] ?? outstanding[0];
+  return '<section class="panel report-notice" role="status"><h2>'+
+    (overdue.length ? '活動報告の提出期限が過ぎています。' : '前回の食材利用報告が完了していません。')+'</h2>'+
+    '<p>'+pretty(first.use)+'ご利用分の活動報告をお願いします。'+
+    (outstanding.length > 1 ? ' 未提出は'+outstanding.length+'件です。' : '')+'</p>'+
+    '<p>すべての報告を送信すると、次回の食品を予約できます。</p>'+
+    '<button class="btn primary" type="button" data-action="navigate" data-id="reports">活動報告を入力する</button></section>';
+}
 function home() {
-  const site = memberSite();
-  if (!site) {
-    return heading('食品を予約する','登録した所在地を確認してください。',true)+
-      '<div class="panel row">'+assignedPlace(null)+'<p>この都道府県の受取拠点は未設定です。</p>'+
-      '<button type="button" class="btn" data-action="navigate" data-id="profile">所在地を確認する</button></div>';
-  }
-  const products = data.products.filter(bookable);
-  return heading('食品を予約する','利用予定日を選び、予約する食品を追加してください。',true)+
-    '<div class="panel context"><div><strong id="use-label">利用予定日</strong>'+
+  const intro = heading('食品を予約する','活動予定日を選び、引き取り場所を確認して食品を追加してください。',true);
+  if (data.restricted) return intro+'<p class="muted">予約履歴から、予約済みの内容と引き取り情報を確認できます。</p>';
+  const products = data.products.filter(product => bookable(product) && (state.filter === 'all' || state.filter === product.site));
+  return intro+
+    '<div class="panel context"><div><strong id="use-label">活動予定日</strong>'+
     '<button type="button" class="btn date-trigger" data-action="calendar" aria-labelledby="use-label date-text date-action">'+
-    '<span>'+icon('calendar')+'<b id="date-text">'+pretty(state.use)+'</b></span><small id="date-action">日付を選ぶ</small></button></div>'+assignedPlace(site)+'</div>'+
-    '<p class="rule">'+icon('info')+'選んだ日に使える食品を表示しています。</p>'+
-    '<div class="list-title"><h2>予約できる食品</h2><p class="count">'+locations[site]+' · '+products.length+'件</p></div>'+
-    (products.length ? '<div class="cards">'+products.map(card).join('')+'</div>' : empty('この日付に予約できる食品はありません。利用予定日を変更できます。'))+
+    '<span>'+icon('calendar')+'<b id="date-text">'+pretty(state.use)+'</b></span><small id="date-action">日付を選ぶ</small></button></div>'+
+    '<label class="field">引き取り拠点<select id="pickup-filter"><option value="all">全拠点</option>'+
+    Object.entries(locations).map(([id,name]) => '<option value="'+escapeHtml(id)+'" '+(state.filter === id ? 'selected' : '')+'>'+escapeHtml(name)+'</option>').join('')+
+    '</select></label></div>'+quotaPanel()+
+    '<div class="list-title"><h2>予約できる食品</h2><p class="count">'+products.length+'件</p></div>'+
+    (products.length ? '<div class="cards">'+products.map(card).join('')+'</div>' : empty('この条件に合う食品はありません。日付や引き取り拠点を変更できます。'))+
     selectionBar();
 }
 function bookingCard(booking) {
@@ -485,7 +532,13 @@ function registerForm() {
     '<label class="field">期限の日付<input required name="expires" type="date" min="'+today+'"></label>'+
     '<label class="field">在庫数<input required name="stock" type="number" min="1" max="9999" step="1" inputmode="numeric"></label>'+
     '<label class="field">単位<input required name="unit" maxlength="10" placeholder="例：袋"></label></div>'+
+    '<label class="field">食品の分類<select name="category"><option value="other">その他</option><option value="tofu">豆腐（単位は丁）</option></select></label>'+
     '<label class="field">商品写真 <span class="form-note">（任意）</span><input name="photo" type="file" accept="image/*"></label>'+
+    '<div class="form-grid"><label class="field">引き取り開始日<input name="pickupFrom" type="date" min="'+today+'"></label>'+
+    '<label class="field">引き取り終了日<input name="pickupUntil" type="date" min="'+today+'"></label></div>'+
+    '<label class="field">引き取り時間帯<select name="pickupSlot"><option value="">どちらの時間帯でも可</option>'+
+    pickupWindows.map(slot => '<option>'+slot+'</option>').join('')+'</select></label>'+
+    '<p class="form-note">日付が空欄の場合は活動当日に引き取れます。1日だけの場合は開始日と終了日を同じ日にしてください。</p>'+
     '<p class="form-note">登録先 · '+locations[state.site]+'</p><p class="error" id="form-error" role="alert"></p>'+
     '<div class="actions"><button class="btn primary" type="submit">登録する</button></div></form></details>';
 }
@@ -493,16 +546,65 @@ function stockRow(product) {
   return '<article class="panel row stock"><div><h3>'+escapeHtml(product.name)+'</h3><p class="muted">'+product.kind+' '+pretty(product.expires)+'</p></div>'+
     '<div class="stock-amount"><small>在庫</small>'+product.stock+' '+escapeHtml(product.unit)+'</div></article>';
 }
+function organizationFields(org = {}, address = {}, required = false) {
+  const need = required ? ' required' : '';
+  const field = (name,label,limit,type='text',value=org[name] ?? '') =>
+    '<label class="field">'+label+'<input type="'+type+'" name="'+name+'" maxlength="'+limit+'" value="'+escapeHtml(value)+'"'+need+'></label>';
+  const places = prefectures.map(place => '<option'+(address.prefecture === place ? ' selected' : '')+'>'+place+'</option>').join('');
+  return field('name','団体名',70)+field('representativeName','代表者名',70,'text',org.representativeName || address.contactName || '')+
+    '<div class="form-grid">'+field('phone','電話番号',32,'tel')+field('email','メールアドレス',254,'email')+'</div>'+
+    '<label class="field">活動種別<input name="activityType" maxlength="60" list="activity-types" value="'+escapeHtml(org.activityType || '')+'"'+need+'></label>'+
+    '<label class="field">通常の利用人数<input type="number" name="usualAttendees" min="0" max="999999" inputmode="numeric" value="'+
+    escapeHtml(org.usualAttendees ?? '')+'"'+need+'></label>'+
+    '<div class="form-grid"><label class="field">都道府県<select name="prefecture"'+need+'><option value="">選択してください</option>'+places+'</select></label>'+
+    field('city','市区町村',70,'text',address.city || '')+'</div>'+
+    field('address','町名・番地',120,'text',address.address || '')+
+    '<label class="field">郵便番号（任意）<input name="postalCode" inputmode="numeric" maxlength="9" value="'+escapeHtml(address.postalCode || '')+'"></label>'+
+    '<label class="field"><span><input type="checkbox" name="approved" '+(org.approved ? 'checked' : '')+'> 利用承認済み</span></label>';
+}
+
 function organizationRow([id,org]) {
   const registered = getProfile(id);
-  const complete = profileComplete(registered);
-  const status = complete ? '登録済み' : registered ? '登録情報の入力待ち' : '未登録';
+  const configured = org.usualAttendees != null;
+  const exceptions = data.exceptions.filter(item => item.organization === id);
   return '<article class="panel row organization-record"><div class="row-head"><h3>'+escapeHtml(org.name)+'</h3>'+
-    '<span class="pill '+(complete ? '' : 'pending')+'">'+status+'</span></div>'+
-    '<dl class="meta"><div><dt>団体ID</dt><dd>'+org.login+'</dd></div>'+
+    '<span class="pill '+(configured ? '' : 'pending')+'">'+(configured ? '利用人数 '+org.usualAttendees+'人' : '利用人数を設定してください')+'</span></div>'+
+    '<dl class="meta"><div><dt>団体ID</dt><dd>'+escapeHtml(org.login)+'</dd></div>'+
     '<div><dt>住所</dt><dd>'+(registered ? addressLabel(registered) : '未登録')+'</dd></div>'+
-    '<div><dt>担当者名</dt><dd>'+(registered?.contactName ? escapeHtml(registered.contactName) : '未登録')+'</dd></div>'+
-    '<div><dt>受取拠点</dt><dd>'+(complete ? locations[siteFor(registered)] || '未設定' : '未割り当て')+'</dd></div></dl></article>';
+    '<div><dt>利用承認</dt><dd>'+(org.approved ? '承認済み' : '未承認')+'</dd></div></dl>'+
+    '<details><summary>団体情報を編集する</summary><form class="form" data-kind="organization" data-id="'+id+'">'+
+    organizationFields(org,registered || {})+'<p class="error" role="alert"></p><button type="submit" class="btn primary">保存する</button></form></details>'+
+    '<details><summary>特別な活動日の豆腐上限</summary>'+
+    (exceptions.length ? '<ul>'+exceptions.map(item => '<li>'+pretty(item.use)+' '+item.quantity+'丁</li>').join('')+'</ul>' : '')+
+    '<form class="form" data-kind="tofu-limit" data-id="'+id+'"><div class="form-grid">'+
+    '<label class="field">活動日<input name="use" type="date" min="'+today+'" required></label>'+
+    '<label class="field">特別上限（丁）<input name="quantity" type="number" min="0" max="999999" inputmode="numeric"></label></div>'+
+    '<p class="form-note">上限を空欄で保存すると、その日の特別上限を解除します。</p>'+
+    '<p class="error" role="alert"></p><button type="submit" class="btn">上限を保存する</button></form></details></article>';
+}
+const reportStatuses = { upcoming:'活動前', waiting:'報告待ち', submitted:'提出済み', overdue:'提出期限超過' };
+function activityCard(item) {
+  const { report } = item;
+  const canSubmit = item.use <= today && !report && (state.role === 'member' || state.manager);
+  return '<article class="panel row"><div class="row-head"><h3>'+escapeHtml(item.organizationName)+' '+pretty(item.use)+'</h3>'+
+    '<span class="pill '+(item.status === 'overdue' ? 'pending' : '')+'">'+reportStatuses[item.status]+'</span></div>'+
+    '<p class="muted">提出期限　'+pretty(item.due)+'</p><ul class="selection-items">'+
+    item.items.map(food => '<li><span>'+escapeHtml(food.name)+'</span><strong>'+food.count+' '+escapeHtml(food.unit)+'</strong></li>').join('')+'</ul>'+
+    (report ? '<dl class="meta"><div><dt>利用人数</dt><dd>'+report.attendees+'人</dd></div>'+
+      '<div><dt>感想・お礼</dt><dd>'+escapeHtml(report.message)+'</dd></div></dl>'+
+      (report.photo ? '<img class="report-photo" src="'+escapeHtml(report.photo)+'" loading="lazy" alt="活動写真">' : '') : '')+
+    (canSubmit ? '<details><summary>'+(state.manager ? '活動報告を代理登録する' : '活動報告を入力する')+'</summary>'+
+      '<form class="form" data-kind="activity-report" data-id="'+item.organization+'" data-use="'+item.use+'">'+
+      '<label class="field">実際の利用人数<input name="attendees" type="number" min="0" max="999999" inputmode="numeric" required></label>'+
+      '<label class="field">感想・お礼・活動内容の一言<textarea name="message" maxlength="300" required></textarea></label>'+
+      '<label class="field">活動写真（任意）<input name="photo" type="file" accept="image/*"></label>'+
+      '<p class="form-note">利用者本人を特定できる写真は避けてください。</p><p class="error" role="alert"></p>'+
+      '<button type="submit" class="btn primary">報告を送信する</button></form></details>' : '')+'</article>';
+}
+function activityReports() {
+  const reports = [...data.reports].sort((a,b) => Number(Boolean(a.report))-Number(Boolean(b.report)) || a.use.localeCompare(b.use));
+  return heading('活動報告',state.role === 'member' ? '引き取り済みの食品について、活動日ごとに報告できます。' : '食材の利用状況と提出状況を確認できます。')+
+    (reports.length ? '<div class="stack">'+reports.map(activityCard).join('')+'</div>' : empty('活動報告はまだありません。'));
 }
 const waiting = booking => booking.status === 'pending';
 const prepared = booking => booking.prepared === true;
@@ -586,7 +688,7 @@ function issueAccount(staff) {
   return '<details class="panel register"><summary>'+(staff ? '拠点スタッフのIDを発行する' : '子ども食堂のIDを発行する')+'</summary>'+
     '<form class="form" id="'+formId+'">'+(staff
       ? '<label class="field">担当拠点<select name="site" required>'+Object.entries(locations).map(([id,name]) => '<option value="'+id+'">'+name+'</option>').join('')+'</select></label>'
-      : '<label class="field">団体名<input name="name" required maxlength="70"></label>')+
+      : organizationFields({approved:true},{},true))+
     '<label class="field">ログインID<input name="login" required minlength="3" maxlength="40" autocomplete="off" autocapitalize="none"></label>'+
     '<label class="field">仮パスワード<input name="password" type="password" required minlength="12" maxlength="128" autocomplete="new-password"></label>'+
     '<p class="form-note">仮パスワードは初回ログイン時に本人が変更します。</p><p class="error" role="alert"></p>'+
@@ -596,28 +698,28 @@ function admin() {
   const isStock = state.tab === 'stock';
   const isOrganizations = state.tab === 'organizations';
   const rows = isStock ? data.products.filter(atSite).map(stockRow) :
-    isOrganizations ? Object.entries(organizations).map(organizationRow) : organizationHandoffs(appointmentsAtSite());
-  const rowsUnit = isStock ? '件' : '団体';
-  const tabs = [['stock','在庫一覧'],['bookings','予約状況'],['organizations','団体一覧']];
-  return heading('管理画面','拠点の在庫、予約状況、団体の登録状況を確認できます。')+
+    isOrganizations ? Object.entries(organizations).map(organizationRow) :
+    state.tab === 'reports' ? data.reports.map(activityCard) : organizationHandoffs(appointmentsAtSite());
+  const scoped = isStock || state.tab === 'bookings';
+  const tabs = [['stock','在庫一覧'],['bookings','予約状況'],['reports','活動報告']];
+  if (state.manager) tabs.push(['organizations','団体一覧']);
+  return heading('管理画面','在庫、予約状況、活動報告を確認できます。')+
     (state.demo ? '<div class="demo-tools"><button type="button" class="btn danger" data-action="reset-demo">デモデータをリセット</button></div>' : '')+
-    (isOrganizations ? '' : '<div class="panel admin-context">'+sites()+'</div>')+
+    (scoped ? '<div class="panel admin-context">'+sites()+'</div>' : '')+
     '<div class="section-bar"><div class="tabs" aria-label="管理メニュー">'+
     tabs.map(([id,label]) => '<button type="button" data-action="admin-tab" data-id="'+id+'" aria-pressed="'+(state.tab === id)+'">'+label+'</button>').join('')+
-    '</div>'+(isOrganizations ? '' : '<span class="count">'+locations[state.site]+' · '+rows.length+rowsUnit+'</span>')+'</div>'+
+    '</div>'+(scoped ? '<span class="count">'+escapeHtml(locations[state.site])+' · '+rows.length+'件</span>' : '')+'</div>'+
     (isStock ? registerForm() : '')+
+    (isOrganizations ? '<datalist id="activity-types"><option value="こども食堂"><option value="フードパントリー"></datalist>' : '')+
     (isOrganizations && state.manager && !state.demo ? issueAccount(false)+issueAccount(true) : '')+
-    (rows.length ? '<div class="stack">'+rows.join('')+'</div>' : empty(isStock ? 'この拠点には登録された食品がありません。' : 'この拠点には予約がありません。'));
+    (rows.length ? '<div class="stack">'+rows.join('')+'</div>' : empty(isStock ? 'この拠点には登録された食品がありません。' : '表示する情報はまだありません。'));
 }
 function allowedRoutes() {
   if (state.role && state.mustChange) return [['password','check','パスワード']];
   if (state.role === 'staff') return [['admin','admin','管理画面']];
   if (state.role !== 'member') return [];
-  const profile = currentProfile();
-  const location = ['profile','pin','団体情報'];
-  const history = ['history','history','予約履歴'];
-  if (profileComplete(profile)) return [['home','home','食品を探す'],history,location];
-  return profile || data.bookings.some(ownsBooking) ? [history,location] : [location];
+  return [['home','home','食品を探す'],['history','history','予約履歴'],
+    ['reports','check','活動報告'],['profile','pin','団体情報']];
 }
 function render() {
   nav.innerHTML = allowedRoutes().map(([page,symbol,label]) => '<button type="button" data-action="navigate" data-id="'+page+'"'+
@@ -626,9 +728,11 @@ function render() {
   const demoNotice = state.demo
     ? '<p class="rule"><strong>デモ環境</strong>　試作用の共有データです。入力には架空の情報をお使いください。</p>'
     : '';
-  main.innerHTML = demoNotice + {login,setup:login,password:passwordPage,profile,home,history:reservationHistory,admin}[state.page]();
+  const notice = state.role === 'member' && !state.mustChange ? reportNotice() : '';
+  main.innerHTML = demoNotice + notice +
+    {login,setup:login,password:passwordPage,profile,home,history:reservationHistory,admin,reports:activityReports}[state.page]();
   const footer = document.querySelector('footer');
-  footer.innerHTML = '<p>たべつな</p>'+(state.role && !state.mustChange && !state.demo
+  footer.innerHTML = '<p>たべつな</p>'+(state.role ? inquiryLink : '')+(state.role && !state.mustChange && !state.demo
     ? '<button type="button" data-action="password">パスワード変更</button>' : '');
   document.body.classList.toggle('has-selection',state.page === 'home' && state.selection.size > 0);
 }
@@ -651,6 +755,7 @@ function endSession() {
   state.mustChange = false;
   state.sites = [];
   state.use = today;
+  state.filter = 'all';
   state.site = 'suga';
   state.tab = 'stock';
   state.quantities.clear();
@@ -690,10 +795,11 @@ function readQuantity(id) {
   const input = document.querySelector('[data-qty="'+id+'"]');
   const product = getProduct(id);
   const amount = input?.valueAsNumber;
-  return Number.isInteger(amount) && amount >= 1 && amount <= product.stock ? amount : null;
+  return Number.isInteger(amount) && amount >= 1 && amount <= availableQuantity(product) ? amount : null;
 }
 function updateStepper(product, value) {
-  const {id,stock} = product;
+  const {id} = product;
+  const stock = availableQuantity(product);
   const row = document.querySelector('[data-product="'+id+'"]');
   row.querySelector('[data-action="decrease"]').disabled = value !== null && value <= 1;
   row.querySelector('[data-action="increase"]').disabled = value !== null && value >= stock;
@@ -704,7 +810,7 @@ function updateStepper(product, value) {
 function changeQuantity(id, increment) {
   const product = getProduct(id);
   const current = readQuantity(id) ?? quantity(product);
-  const value = Math.min(product.stock, Math.max(1, current + increment));
+  const value = Math.min(availableQuantity(product), Math.max(1, current + increment));
   document.querySelector('[data-qty="'+id+'"]').value = value;
   state.quantities.set(id,value);
   updateStepper(product,value);
@@ -729,7 +835,7 @@ function toggleSelection(product, button) {
   document.body.classList.toggle('has-selection',!bar.hidden);
 }
 function canReserve(product, count) {
-  return product && bookable(product) && Number.isInteger(count) && count > 0 && count <= product.stock;
+  return product && bookable(product) && Number.isInteger(count) && count > 0 && count <= availableQuantity(product);
 }
 function pruneSelection() {
   const previous = state.selection.size;
@@ -746,22 +852,42 @@ function reviewSelection(trigger) {
     focus('#page-title');
     return;
   }
-  draft = {requestId:crypto.randomUUID(),items:[...state.selection],site:memberSite(),use:state.use,pickup:state.use,organization:state.organization};
-  const items = draft.items.map(([id,count]) => {
+  const items = [...state.selection];
+  const tofuCount = items.reduce((sum,[id,count]) => sum+(getProduct(id).category === 'tofu' ? count : 0),0);
+  if (tofuCount > tofuQuota().remaining) {
+    announce('選択中の豆腐が、残りの予約枠を超えています。数量を減らしてください。');
+    return;
+  }
+  draft = {requestId:crypto.randomUUID(),items,use:state.use};
+  const groups = new Map();
+  for (const [id,count] of items) {
     const product = getProduct(id);
-    return '<li><span>'+escapeHtml(product.name)+'</span><strong>'+count+' '+escapeHtml(product.unit)+'</strong></li>';
-  }).join('');
-  openDialog('予約内容の確認','<h3>予約商品（'+draft.items.length+'品）</h3><ul class="selection-items">'+items+'</ul>'+
-    '<dl class="details"><div><dt>利用予定日</dt><dd>'+pretty(draft.use)+'</dd></div>'+
-    '<div><dt>受取日</dt><dd>'+pretty(draft.pickup)+'</dd></div><div><dt>受取場所</dt><dd>'+locations[draft.site]+'</dd></div></dl>'+
-    '<label class="field">受取時間<select id="pickup-slot">'+pickupWindows.map(slot => '<option>'+slot+'</option>').join('')+'</select></label>'+
+    const {from,until} = pickupRange(product,draft.use);
+    const key = JSON.stringify([product.site,from,until,product.pickupSlot]);
+    if (!groups.has(key)) groups.set(key,{site:product.site,from,until,slot:product.pickupSlot,items:[]});
+    groups.get(key).items.push({product,count});
+  }
+  draft.groups = [...groups.values()];
+  const sections = draft.groups.map((group,index) =>
+    '<fieldset class="pickup-group"><legend>引き取り場所　'+escapeHtml(locations[group.site])+'</legend>'+
+    '<ul class="selection-items">'+group.items.map(({product,count}) =>
+      '<li><span>'+escapeHtml(product.name)+'</span><strong>'+count+' '+escapeHtml(product.unit)+'</strong></li>').join('')+'</ul>'+
+    '<label class="field">引き取り日<input type="date" id="pickup-day-'+index+'" min="'+group.from+'" max="'+group.until+'" value="'+group.until+'" required></label>'+
+    '<label class="field">引き取り時間帯<select id="pickup-slot-'+index+'">'+
+    (group.slot ? [group.slot] : pickupWindows).map(slot => '<option>'+slot+'</option>').join('')+'</select></label></fieldset>').join('');
+  openDialog('予約内容の確認','<p>活動予定日　'+pretty(draft.use)+'</p>'+sections+
     '<p class="error" role="alert"></p><div class="actions"><button class="btn" type="button" data-action="close">戻る</button><button class="btn primary" type="button" data-action="confirm">予約を確定する</button></div>', trigger);
 }
 async function confirm() {
   if (!draft) return;
-  const {requestId,items,use} = draft;
-  const slot = document.querySelector('#pickup-slot').value;
-  await api('bookings','POST',{requestId,use,slot,items:items.map(([product,count]) => ({product,count}))});
+  const {requestId,items,use,groups} = draft;
+  const selections = groups.flatMap((group,index) => {
+    const date = document.querySelector('#pickup-day-'+index);
+    if (!date.checkValidity()) throw new Error('引き取り可能な日を選んでください。');
+    const slot = document.querySelector('#pickup-slot-'+index).value;
+    return group.items.map(({product,count}) => ({product:product.id,count,pickup:date.value,slot}));
+  });
+  await api('bookings','POST',{requestId,use,items:selections});
   for (const [id] of items) state.quantities.delete(id);
   state.selection.clear();
   draft = null;
@@ -865,16 +991,53 @@ async function changeMyPassword(_form, fields) {
     announce('パスワードを変更しました。');
   }
 }
+function readOrganization(fields) {
+  return Object.fromEntries([
+    ...['name','representativeName','phone','email','activityType','prefecture','city','address']
+      .map(key => [key,fields.get(key).trim()]),
+    ['postalCode',normalizePostalCode(fields.get('postalCode') || '')],
+    ['approved',fields.has('approved')],
+    ['usualAttendees',fields.get('usualAttendees') === '' ? null : Number(fields.get('usualAttendees'))]
+  ]);
+}
 async function createAccount(form, fields) {
+  const staff = form.id === 'staff-account-form';
   await api('accounts','POST',{
-    role:form.id === 'staff-account-form' ? 'staff' : 'member',
+    role:staff ? 'staff' : 'member',
     login:fields.get('login').trim().toLowerCase(),password:fields.get('password'),
-    name:fields.get('name'),site:fields.get('site')
+    ...(staff ? {site:fields.get('site')} : readOrganization(fields))
   });
   form.reset();
   if (await refreshAfterSave()) {
     render();
     announce('ログインIDを発行しました。');
+  }
+}
+async function saveOrganization(form, fields) {
+  await api('organizations/'+form.dataset.id,'PUT',readOrganization(fields));
+  if (await refreshAfterSave()) {
+    render();
+    announce('団体情報を保存しました。');
+  }
+}
+async function saveTofuLimit(form, fields) {
+  const quantity = fields.get('quantity');
+  await api('tofu-limit','PUT',{organization:form.dataset.id,use:fields.get('use'),quantity:quantity === '' ? null : Number(quantity)});
+  if (await refreshAfterSave()) {
+    render();
+    announce('豆腐の上限を保存しました。');
+  }
+}
+async function saveActivityReport(form, fields) {
+  let photo;
+  try { photo = await photoData(fields.get('photo')); }
+  catch { throw new Error('写真を読み込めません。別の画像を選んでください。'); }
+  await api('reports','POST',{organization:form.dataset.id,use:form.dataset.use,attendees:Number(fields.get('attendees')),
+    message:fields.get('message'),photo});
+  if (await refreshAfterSave()) {
+    render();
+    focusHeading();
+    announce('活動報告を送信しました。');
   }
 }
 async function saveLocation(form, fields) {
@@ -900,16 +1063,10 @@ async function saveLocation(form, fields) {
     document.querySelector('#location-error').textContent = '町名に続けて番地を入力してください。';
     return;
   }
-  const site = siteFor(profile);
-  const previousSite = memberSite();
   await api('profile','PUT',profile);
-  if (site !== previousSite) {
-    state.quantities.clear();
-    state.selection.clear();
-  }
   if (await refreshAfterSave()) {
     navigate('home');
-    announce(site ? '団体情報を保存しました。受取拠点は「'+locations[site]+'」です。' : '団体情報を保存しました。受取拠点は未設定です。');
+    announce('団体情報を保存しました。');
   }
 }
 function refreshLocationPreview(form) {
@@ -1008,7 +1165,9 @@ async function registerFood(_form, fields) {
     throw new Error('写真を読み込めません。別の画像を選んでください。');
   }
   await api('products','POST',{site,photo,name:fields.get('name'),unit:fields.get('unit'),
-    kind:fields.get('kind'),expires:fields.get('expires'),stock:Number(fields.get('stock'))});
+    kind:fields.get('kind'),expires:fields.get('expires'),stock:Number(fields.get('stock')),
+    category:fields.get('category'),pickupFrom:fields.get('pickupFrom') || null,
+    pickupUntil:fields.get('pickupUntil') || null,pickupSlot:fields.get('pickupSlot') || null});
   if (await refreshAfterSave()) {
     render();
     announce(locations[site]+'に食品を登録しました。');
@@ -1042,9 +1201,12 @@ main.addEventListener('submit', async event => {
     'member-account-form': createAccount,
     'staff-account-form': createAccount,
     'location-form': saveLocation,
-    'register-form': registerFood
+    'register-form': registerFood,
+    organization: saveOrganization,
+    'tofu-limit': saveTofuLimit,
+    'activity-report': saveActivityReport
   };
-  const handle = handlers[form.id];
+  const handle = handlers[form.id || form.dataset.kind];
   if (!handle) return;
   event.preventDefault();
   const button = form.querySelector('button[type="submit"]');
@@ -1073,6 +1235,15 @@ main.addEventListener('input', event => {
   updateStepper(getProduct(id),value);
 });
 main.addEventListener('change', event => {
+  if (event.target.id === 'pickup-filter') {
+    state.filter = event.target.value;
+    render();
+    focus('#pickup-filter');
+    return;
+  }
+  if (event.target.form?.id === 'register-form' && event.target.name === 'category' && event.target.value === 'tofu') {
+    event.target.form.elements.unit.value = '丁';
+  }
   const {appointment,preparation} = event.target.dataset;
   if (appointment && preparation) {
     void markPreparation(appointment,preparation,event.target);
@@ -1146,7 +1317,7 @@ document.addEventListener('click', event => {
     case 'reset-demo-confirm': void runButton(button,resetDemo); break;
     case 'handoff': void runButton(button,() => completeHandoff(id)); break;
     case 'admin-tab':
-      if (state.role !== 'staff' || !['stock','bookings','organizations'].includes(id)) break;
+      if (state.role !== 'staff' || !['stock','bookings','reports','organizations'].includes(id) || (id === 'organizations' && !state.manager)) break;
       state.tab = id;
       render();
       focus('[data-action="admin-tab"][data-id="'+id+'"]');
@@ -1155,7 +1326,7 @@ document.addEventListener('click', event => {
 });
 function canRefreshView() {
   return state.role && !pendingRequests && !document.hidden && !modal.open &&
-    ['home','history','admin'].includes(state.page) && !main.querySelector('form:focus-within, input:focus');
+    ['home','history','admin','reports'].includes(state.page) && !main.querySelector('form:focus-within, input:focus');
 }
 async function refreshView() {
   if (!canRefreshView()) return;

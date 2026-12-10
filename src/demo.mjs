@@ -38,14 +38,16 @@ export async function refreshDemo(db, day, { reset = false } = {}) {
   const comparison = reset ? '<=' : '<';
   const due = '(SELECT refreshed_on FROM demo_calendar WHERE id = 1) ' + comparison + ' ?';
   await db.batch([
+    db.prepare('DELETE FROM activity_reports WHERE ' + due).bind(day),
+    db.prepare('DELETE FROM tofu_limit_overrides WHERE ' + due).bind(day),
     db.prepare('DELETE FROM bookings WHERE ' + due).bind(day),
     db.prepare('DELETE FROM booking_batches WHERE ' + due).bind(day),
     db.prepare('DELETE FROM products WHERE ' + due).bind(day),
     ...profiles.map(([login, prefecture, city, postalCode]) => db.prepare(`
       UPDATE organizations
-      SET prefecture = ?, city = ?, address = 'デモ町1-2-3', contact_name = 'デモ担当', postal_code = ?
+      SET prefecture = ?, city = ?, address = 'デモ町1-2-3', contact_name = 'デモ担当', postal_code = ?, usual_attendees = ?
       WHERE id = (SELECT organization_id FROM accounts WHERE login = ?) AND ${due}
-    `).bind(prefecture, city, postalCode, login, day)),
+    `).bind(prefecture, city, postalCode, login === 'hidamari' ? 50 : 100, login, day)),
     ...foods.map(([site, name, , kind, days, stock, unit]) => db.prepare(`
       INSERT INTO products(id, site, name, kind, expires, stock, unit)
       SELECT ?, ?, ?, ?, date(?, ?), ?, ? WHERE ${due}

@@ -18,3 +18,8 @@ FROM (
   UNION ALL SELECT 'aozora', 'member', 'da300000-0000-4000-8000-000000000002', NULL
   UNION ALL SELECT 'staff', 'staff', NULL, 'all'
 );
+
+UPDATE organizations SET usual_attendees = 50
+  WHERE id = 'da300000-0000-4000-8000-000000000001' AND usual_attendees IS NULL;
+UPDATE organizations SET usual_attendees = 100
+  WHERE id = 'da300000-0000-4000-8000-000000000002' AND usual_attendees IS NULL;
