@@ -4,13 +4,21 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { digest, randomToken } from '../src/security.mjs';
+import { sendProductMail } from '../src/product-mail.mjs';
 
 const appUrl = 'https://tabetsuna.test';
 const today = new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
 const firstSlot = '10:00〜12:00';
 const tempPassword = 'Test-only-first-password';
 const newPassword = 'Test-only-changed-password';
-const workerModules = ['worker', 'security', 'demo'].map(name => ({ type: 'ESModule', path: 'src/' + name + '.mjs' }));
+const workerModules = ['worker', 'security', 'demo', 'activity-reports', 'product-mail'].map(name => ({ type: 'ESModule', path: 'src/' + name + '.mjs' }));
+
+async function migrate(db, files = ['0001_initial.sql', '0002_food_access_and_reports.sql']) {
+  for (const file of files) {
+    const schema = await readFile('migrations/' + file, 'utf8');
+    await db.batch(schema.trim().split(/;\n+(?=(?:CREATE|ALTER|UPDATE|INSERT|DROP) )/).map(sql => db.prepare(sql)));
+  }
+}
 
 test('Worker and D1 share bookings between accounts and enforce roles and stock', async t => {
   const mf = new Miniflare(convertV4MiniflareOptions({
@@ -20,8 +28,7 @@ test('Worker and D1 share bookings between accounts and enforce roles and stock'
   }));
   t.after(() => mf.dispose());
   const db = await mf.getD1Database('DB');
-  const schema = await readFile('migrations/0001_initial.sql', 'utf8');
-  await db.batch(schema.trim().split(/;\s+(?=CREATE )/).map(sql => db.prepare(sql)));
+  await migrate(db);
   const setupToken = randomToken();
   await db.prepare('INSERT INTO setup_codes VALUES (?, ?)').bind(await digest(setupToken), Math.floor(Date.now() / 1000) + 600).run();
 
@@ -79,7 +86,7 @@ test('Worker and D1 share bookings between accounts and enforce roles and stock'
   const memberState = await state(member);
   const bread = memberState.products.find(product => product.name === '食パン').id;
   const tofu = memberState.products.find(product => product.name === '豆腐').id;
-  assert.equal(memberState.products.length,2);
+  assert.equal(memberState.products.length,3);
   assert.equal((await state(staff)).products.length,1);
   assert.equal(Object.values((await state(staff)).profiles).some(org => org.prefecture === '栃木県'),false);
 
@@ -123,8 +130,7 @@ test('Staff can reset demo bookings, inventory and profiles while keeping demo s
   }));
   t.after(() => mf.dispose());
   const db = await mf.getD1Database('DEMO_DB');
-  const schema = await readFile('migrations/0001_initial.sql', 'utf8');
-  await db.batch(schema.trim().split(/;\s+(?=CREATE )/).map(sql => db.prepare(sql)));
+  await migrate(db);
   const demoSeed = await readFile('demo/initialize.sql', 'utf8');
   await db.batch(demoSeed.trim().split(/;\s+/).map(sql => db.prepare(sql)));
 
@@ -157,12 +163,12 @@ test('Staff can reset demo bookings, inventory and profiles while keeping demo s
     }
     return res.headers.get('Set-Cookie').split(';')[0];
   }));
-  assert.deepEqual((await state(hidamari)).session.sites, ['suga']);
+  assert.deepEqual((await state(hidamari)).session.sites, ['suga', 'sano']);
   const member = await state(aozora);
-  assert.deepEqual(member.session.sites, ['sano']);
+  assert.deepEqual(member.session.sites, ['suga', 'sano']);
   assert.equal(member.session.mustChange, false);
   assert.equal((await state(staff)).products.length, 6);
-  const food = member.products[0];
+  const food = member.products.find(item => item.site === 'sano');
   const booked = await request('bookings', { method: 'POST', cookie: aozora, body: {
     use: today, slot: firstSlot, requestId: crypto.randomUUID(),
     items: [{ product: food.id, count: 1 }]
@@ -195,13 +201,14 @@ test('Staff can reset demo bookings, inventory and profiles while keeping demo s
   assert.equal(resetMember.products.find(item => item.name === food.name).stock, food.stock);
   assert.equal(resetStaff.products.length, 6);
   assert.equal(resetStaff.bookings.length, 0);
+  assert.equal(await db.prepare('SELECT COUNT(*) FROM product_notifications').first('COUNT(*)'), 0);
 
   for (const [path, method] of [['password','PUT'], ['accounts','POST'], ['setup','POST']]) {
     assert.equal((await request(path, { method, cookie: staff, body: {} })).status, 403);
   }
   await db.prepare("UPDATE demo_calendar SET refreshed_on = '2000-01-01'").run();
   const [nextMember, nextStaff] = await Promise.all([state(aozora), state(staff)]);
-  assert.notEqual(nextMember.products[0].id, resetMember.products[0].id);
+  assert.notEqual(nextMember.products.find(item => item.name === food.name).id, resetMember.products.find(item => item.name === food.name).id);
   assert.equal(nextMember.products.find(item => item.name === food.name).stock, food.stock);
   assert.equal(nextStaff.products.length, 6);
   assert.equal(nextStaff.products.filter(item => item.photo.startsWith('/demo-foods/')).length, 6);
@@ -214,4 +221,170 @@ test('Browser entry point uses the Worker API and contains no demo account or lo
   assert.doesNotThrow(() => new vm.Script(script));
   assert.match(script, /fetch\('\/api\//);
   assert.doesNotMatch(script, /localStorage|demo2026|staffLogin/);
+});
+
+test('No.002 preserves history, applies cross-site tofu quotas, and gates food on delivered activity reports', async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions({
+    modules: workerModules, compatibilityDate: '2026-10-30',
+    compatibilityFlags: ['nodejs_compat'], d1Databases: { DB: 'tabetsuna-no002' }
+  }));
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database('DB');
+  const date = offset => new Date(Date.parse(today) + offset * 86400000).toISOString().slice(0,10);
+  const token = randomToken();
+  const org = crypto.randomUUID();
+  const legacyProduct = crypto.randomUUID();
+  const legacyBatch = crypto.randomUUID();
+  const legacyBooking = crypto.randomUUID();
+  await migrate(db,['0001_initial.sql']);
+  await db.batch([
+    db.prepare('INSERT INTO organizations (id,name,prefecture) VALUES (?, ?, ?)').bind(org,'移行検証団体','埼玉県'),
+    db.prepare('INSERT INTO products VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(legacyProduct,'suga','木綿豆腐','賞味期限',date(14),18,'丁',''),
+    db.prepare('INSERT INTO booking_batches VALUES (?, ?, ?)').bind(legacyBatch,org,'legacy'),
+    db.prepare(`INSERT INTO bookings(id,batch_id,organization_id,product_id,site,quantity,use_date,pickup_date,slot,
+      created_at,status,prepared,handed_over_at) VALUES (?,?,?,?,?,?,?,?,?,?,'done',1,?)`)
+      .bind(legacyBooking,legacyBatch,org,legacyProduct,'suga',2,date(-10),date(-10),firstSlot,1,new Date().toISOString()),
+    db.prepare('INSERT INTO setup_codes VALUES (?, ?)').bind(await digest(token),Math.floor(Date.now()/1000)+600)
+  ]);
+  await migrate(db,['0002_food_access_and_reports.sql']);
+  assert.equal(await db.prepare('SELECT stock FROM products WHERE id = ?').bind(legacyProduct).first('stock'),16);
+  assert.equal(await db.prepare('SELECT report_required FROM bookings WHERE id = ?').bind(legacyBooking).first('report_required'),0);
+  assert.equal(await db.prepare('SELECT category FROM product_details WHERE product_id = ?').bind(legacyProduct).first('category'),'tofu');
+
+  const request = (path, body, cookie, method = body === undefined ? 'GET' : 'POST') =>
+    mf.dispatchFetch(appUrl + '/api/' + path, {
+      method, headers:{Origin:appUrl,'Content-Type':'application/json',...(cookie && {Cookie:cookie})},
+      body:body === undefined ? undefined : JSON.stringify(body)
+    });
+  const auth = response => response.headers.get('set-cookie')?.split(';')[0];
+  const login = async (username,password) => {
+    const res = await request('login',{login:username,password});
+    assert.equal(res.status,200,await res.clone().text());
+    return auth(res);
+  };
+  const init = await request('setup',{token,login:'no002-owner',password:newPassword});
+  assert.equal(init.status,200,await init.clone().text());
+  const owner = auth(init);
+  async function issue(fields) {
+    const res = await request('accounts',{...fields,password:tempPassword},owner);
+    assert.equal(res.status,204,await res.text());
+    const cookie = await login(fields.login,tempPassword);
+    assert.equal((await request('password',{current:tempPassword,password:newPassword},cookie,'PUT')).status,204);
+    return cookie;
+  }
+  const account = {
+    role:'member', login:'no002-dining', name:'検証こども食堂', representativeName:'検証担当',
+    phone:'048-000-0000', email:'registered@example.test', activityType:'こども食堂',
+    usualAttendees:21, approved:true, prefecture:'大阪府', city:'大阪市', address:'架空1番地', postalCode:''
+  };
+  const member = await issue(account);
+  const unconfigured = await issue({role:'member',login:'no002-unconfigured',name:'人数未設定'});
+  const suga = await issue({role:'staff',login:'no002-suga',site:'suga'});
+  const sano = await issue({role:'staff',login:'no002-sano',site:'sano'});
+  const state = async cookie => {
+    const res = await request('state',undefined,cookie);
+    assert.equal(res.status,200,await res.clone().text());
+    return res.json();
+  };
+  const organization = (await state(member)).session.organization;
+  const makerProduct = async (cookie, site, name, category, custom = {}) => {
+    const res = await request('products',{
+      site,name,category,kind:'賞味期限',expires:date(14),stock:40,unit:category === 'tofu' ? '丁' : '袋',
+      photo:'data:image/jpeg;base64,/9j/2Q==',...custom
+    },cookie);
+    assert.equal(res.status,204,await res.text());
+    return (await state(cookie)).products.find(product => product.name === name);
+  };
+  assert.equal((await request('organizations/'+organization,{usualAttendees:200},member,'PUT')).status,403);
+  assert.equal((await request('organizations/'+organization,{usualAttendees:23},owner,'PUT')).status,204);
+  assert.equal((await state(member)).tofu.defaultLimit,11);
+  assert.equal((await request('organizations/'+organization,{usualAttendees:21},owner,'PUT')).status,204);
+
+  const a = await makerProduct(suga,'suga','木綿豆腐の別入荷','tofu');
+  const b = await makerProduct(sano,'sano','絹ごし豆腐','tofu');
+  const nonTofu = await makerProduct(sano,'sano','お米','other',{
+    pickupFrom:today,pickupUntil:date(3),pickupSlot:firstSlot
+  });
+  assert.deepEqual((await state(member)).session.sites,['suga','sano']);
+  assert.ok((await state(member)).products.some(product => product.id === b.id));
+  assert.ok((await state(suga)).products.every(product => product.site === 'suga'));
+  assert.equal((await request('products',{site:'sano'},suga)).status,403);
+
+  const order = (items,use=today) => ({requestId:crypto.randomUUID(),use,slot:firstSlot,items});
+  assert.equal((await request('bookings',order([{product:a.id,count:1}]),unconfigured)).status,409);
+  const combined = order([{product:a.id,count:3},{product:b.id,count:2}]);
+  assert.equal((await request('bookings',combined,member)).status,204);
+  assert.equal((await request('bookings',combined,member)).status,204);
+  const parallel = await Promise.all([a,b].map(product => request('bookings',order([{product:product.id,count:4}]),member)));
+  assert.deepEqual(parallel.map(response => response.status).sort(),[204,409]);
+  const booked = await state(member);
+  assert.equal(booked.tofu.totals[today],9);
+  const cancelled = booked.bookings.find(row => row.product === a.id && row.count === 3);
+  assert.equal((await request('bookings/'+cancelled.id+'/cancel',{},member)).status,204);
+  assert.equal((await state(member)).tofu.totals[today],6);
+  assert.equal((await request('tofu-limit',{organization,use:today,quantity:18},suga,'PUT')).status,403);
+  assert.equal((await request('tofu-limit',{organization,use:today,quantity:18},owner,'PUT')).status,204);
+  assert.equal((await request('bookings',order([{product:a.id,count:12}]),member)).status,204);
+  assert.equal((await state(member)).tofu.totals[today],18);
+  assert.equal((await request('bookings',order([{product:b.id,count:1}],date(1)),member)).status,204);
+  assert.equal((await request('bookings',order([{product:nonTofu.id,count:18,pickup:date(1)}],date(2)),member)).status,204);
+  assert.equal((await request('bookings',order([{product:nonTofu.id,count:1}],date(4)),member)).status,409);
+
+  const active = (await state(member)).bookings.filter(row => row.use === today && row.status === 'pending');
+  for (const [site,cookie] of [['suga',suga],['sano',sano]]) {
+    const group = {site,organization,pickup:today,slot:firstSlot};
+    assert.equal((await request('preparation',{...group,ids:active.filter(b => b.site === site).map(b => b.id),checked:true},cookie)).status,204);
+    assert.equal((await request('handoff',group,cookie)).status,204);
+  }
+  const delivered = await state(member);
+  assert.equal(delivered.tofu.totals[today],18);
+  assert.equal(delivered.restricted,false);
+  assert.equal((await request('bookings/'+active[0].id+'/cancel',{},member)).status,409);
+  assert.equal(delivered.reports.filter(r => r.status === 'waiting').length,1);
+
+  await db.prepare("UPDATE bookings SET use_date = ? WHERE organization_id = ? AND status = 'done'").bind(date(-1),organization).run();
+  const overdue = active.find(row => row.site === 'suga' && row.count === 12);
+  await db.prepare('UPDATE bookings SET use_date = ? WHERE id = ?').bind(date(-8),overdue.id).run();
+  const restricted = await state(member);
+  assert.equal(restricted.restricted,true);
+  assert.deepEqual(restricted.products,[]);
+  assert.ok(restricted.bookings.some(row => row.use === date(2)));
+  assert.equal(restricted.reports.find(row => row.use === date(-8)).status,'overdue');
+  assert.equal(restricted.reports.find(row => row.use === date(-1)).status,'waiting');
+  assert.equal((await request('products/'+a.id+'/photo',undefined,member)).status,403);
+  assert.equal((await request('bookings',order([{product:a.id,count:1}],date(1)),member)).status,403);
+
+  const photo = 'data:image/jpeg;base64,/9j/2Q==';
+  assert.equal((await request('reports',{use:date(-1),attendees:17,message:'おいしく利用しました',photo},member)).status,204);
+  assert.equal((await request('reports',{use:date(-1),attendees:17,message:'二重送信'},member)).status,409);
+  assert.equal((await state(member)).restricted,true);
+  assert.equal((await request('reports',{organization,use:date(-8),attendees:19,message:'紙の報告'},owner)).status,204);
+  const released = await state(member);
+  assert.equal(released.restricted,false);
+  assert.equal(released.reports.find(row => row.use === date(-8)).report.onBehalf,true);
+  const makerReports = (await state(sano)).reports;
+  assert.equal(makerReports.length,1);
+  assert.ok(makerReports[0].items.every(food => food.name === b.name));
+  assert.equal((await request(makerReports[0].report.photo.replace('/api/',''),undefined,sano)).status,200);
+  assert.equal((await request(makerReports[0].report.photo.replace('/api/',''),undefined,unconfigured)).status,404);
+  assert.ok((await state(owner)).reports.some(item => item.status === 'upcoming'));
+  assert.equal((await request('reports',{use:date(-10),attendees:2,message:'過去分'},member)).status,409);
+
+  const sent = [];
+  const mailEnv = {DB:db,PRODUCT_MAIL_FROM:'notifications@example.test',PRODUCT_MAIL:{
+    async send(message) {
+      assert.equal(message.to,'registered@example.test');
+      assert.equal(message.subject,'【たべつな】新しい食材が登録されました');
+      if (message.text.includes('お米')) throw new Error('provider rejected');
+      sent.push(message);
+    }
+  }};
+  await Promise.all([sendProductMail(mailEnv),sendProductMail(mailEnv)]);
+  await sendProductMail(mailEnv);
+  assert.equal(sent.length,2);
+  assert.ok(sent.some(message => message.text.includes('提供数量：40丁')));
+  assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM product_notifications WHERE status = 'failed'").first('n'),1);
+  assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM product_notifications WHERE status = 'sent'").first('n'),2);
+  assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM product_notifications WHERE product_id = ?').bind(legacyProduct).first('n'),0);
 });
