@@ -358,7 +358,7 @@ const profileComplete = profile => Boolean(profile?.address && profile.contactNa
 const ownsBooking = booking => state.role === 'member' && booking.organization === state.organization;
 const atSite = product => product.site === state.site;
 function pickupRange(product, use = state.use) {
-  const start = product.pickupFrom ?? use;
+  const start = product.pickupFrom ?? today;
   const end = product.pickupUntil ?? use;
   return { from: start < today ? today : start, until: end > use ? use : end };
 }
@@ -475,7 +475,7 @@ const empty = message => '<div class="panel quote">'+icon('bowl')+'<p>'+message+
 function pickupDateLabel(product) {
   const dates = product.pickupFrom
     ? (product.pickupFrom === product.pickupUntil ? pretty(product.pickupFrom) : pretty(product.pickupFrom)+'〜'+pretty(product.pickupUntil))
-    : '活動当日';
+    : '活動予定日まで';
   return dates+' '+(product.pickupSlot || '時間帯を選択');
 }
 function quotaPanel() {
@@ -538,7 +538,7 @@ function registerForm() {
     '<label class="field">引き取り終了日<input name="pickupUntil" type="date" min="'+today+'"></label></div>'+
     '<label class="field">引き取り時間帯<select name="pickupSlot"><option value="">どちらの時間帯でも可</option>'+
     pickupWindows.map(slot => '<option>'+slot+'</option>').join('')+'</select></label>'+
-    '<p class="form-note">日付が空欄の場合は活動当日に引き取れます。1日だけの場合は開始日と終了日を同じ日にしてください。</p>'+
+    '<p class="form-note">日付が空欄の場合は、予約する日から活動予定日まで引き取れます。1日だけの場合は開始日と終了日を同じ日にしてください。</p>'+
     '<p class="form-note">登録先 · '+locations[state.site]+'</p><p class="error" id="form-error" role="alert"></p>'+
     '<div class="actions"><button class="btn primary" type="submit">登録する</button></div></form></details>';
 }
@@ -873,6 +873,7 @@ function reviewSelection(trigger) {
     '<ul class="selection-items">'+group.items.map(({product,count}) =>
       '<li><span>'+escapeHtml(product.name)+'</span><strong>'+count+' '+escapeHtml(product.unit)+'</strong></li>').join('')+'</ul>'+
     '<label class="field">引き取り日<input type="date" id="pickup-day-'+index+'" min="'+group.from+'" max="'+group.until+'" value="'+group.until+'" required></label>'+
+    '<p class="form-note">選べる日付　'+pretty(group.from)+(group.from === group.until ? '' : '〜'+pretty(group.until))+'</p>'+
     '<label class="field">引き取り時間帯<select id="pickup-slot-'+index+'">'+
     (group.slot ? [group.slot] : pickupWindows).map(slot => '<option>'+slot+'</option>').join('')+'</select></label></fieldset>').join('');
   openDialog('予約内容の確認','<p>活動予定日　'+pretty(draft.use)+'</p>'+sections+
