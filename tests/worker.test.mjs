@@ -13,7 +13,7 @@ const tempPassword = 'Test-only-first-password';
 const newPassword = 'Test-only-changed-password';
 const workerModules = ['worker', 'security', 'demo', 'activity-reports', 'product-mail'].map(name => ({ type: 'ESModule', path: 'src/' + name + '.mjs' }));
 
-async function migrate(db, files = ['0001_initial.sql', '0002_food_access_and_reports.sql']) {
+async function migrate(db, files = ['0001_initial.sql', '0002_food_access_and_reports.sql', '0003_pickup_through_use_date.sql']) {
   for (const file of files) {
     const schema = await readFile('migrations/' + file, 'utf8');
     await db.batch(schema.trim().split(/;\n+(?=(?:CREATE|ALTER|UPDATE|INSERT|DROP) )/).map(sql => db.prepare(sql)));
@@ -247,7 +247,7 @@ test('No.002 preserves history, applies cross-site tofu quotas, and gates food o
       .bind(legacyBooking,legacyBatch,org,legacyProduct,'suga',2,date(-10),date(-10),firstSlot,1,new Date().toISOString()),
     db.prepare('INSERT INTO setup_codes VALUES (?, ?)').bind(await digest(token),Math.floor(Date.now()/1000)+600)
   ]);
-  await migrate(db,['0002_food_access_and_reports.sql']);
+  await migrate(db,['0002_food_access_and_reports.sql','0003_pickup_through_use_date.sql']);
   assert.equal(await db.prepare('SELECT stock FROM products WHERE id = ?').bind(legacyProduct).first('stock'),16);
   assert.equal(await db.prepare('SELECT report_required FROM bookings WHERE id = ?').bind(legacyBooking).first('report_required'),0);
   assert.equal(await db.prepare('SELECT category FROM product_details WHERE product_id = ?').bind(legacyProduct).first('category'),'tofu');
@@ -304,7 +304,7 @@ test('No.002 preserves history, applies cross-site tofu quotas, and gates food o
   const a = await makerProduct(suga,'suga','木綿豆腐の別入荷','tofu');
   const b = await makerProduct(sano,'sano','絹ごし豆腐','tofu');
   const nonTofu = await makerProduct(sano,'sano','お米','other',{
-    pickupFrom:today,pickupUntil:date(3),pickupSlot:firstSlot
+    pickupFrom:date(1),pickupUntil:date(3),pickupSlot:firstSlot
   });
   assert.deepEqual((await state(member)).session.sites,['suga','sano']);
   assert.ok((await state(member)).products.some(product => product.id === b.id));
@@ -327,8 +327,12 @@ test('No.002 preserves history, applies cross-site tofu quotas, and gates food o
   assert.equal((await request('tofu-limit',{organization,use:today,quantity:18},owner,'PUT')).status,204);
   assert.equal((await request('bookings',order([{product:a.id,count:12}]),member)).status,204);
   assert.equal((await state(member)).tofu.totals[today],18);
-  assert.equal((await request('bookings',order([{product:b.id,count:1}],date(1)),member)).status,204);
+  assert.equal((await request('bookings',order([{product:b.id,count:1,pickup:date(1)}],date(2)),member)).status,204);
+  assert.equal((await request('bookings',order([{product:b.id,count:1,pickup:date(3)}],date(2)),member)).status,400);
+  assert.equal((await request('bookings',order([{product:b.id,count:1,pickup:date(-1)}],date(2)),member)).status,400);
+  assert.equal((await request('bookings',order([{product:nonTofu.id,count:1,pickup:today}],date(2)),member)).status,409);
   assert.equal((await request('bookings',order([{product:nonTofu.id,count:18,pickup:date(1)}],date(2)),member)).status,204);
+  assert.ok((await state(member)).bookings.some(row => row.product === b.id && row.use === date(2) && row.pickup === date(1)));
   assert.equal((await request('bookings',order([{product:nonTofu.id,count:1}],date(4)),member)).status,409);
 
   const active = (await state(member)).bookings.filter(row => row.use === today && row.status === 'pending');
